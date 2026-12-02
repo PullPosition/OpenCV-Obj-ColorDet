@@ -8,6 +8,9 @@ cap = cv.VideoCapture(0)
 
 FILE_NAME = "colors.json"
 
+bounds_list = []
+mask = None
+
 #Opens a JSON file for pre-defined colors, if it exists
 if os.path.exists(FILE_NAME):
 	with open(FILE_NAME, "r", encoding="utf-8") as file:
@@ -86,22 +89,42 @@ img_hsv = None
 
 #This function implements an event that allows the user to obtain the HSV values
 #of the camera, in an area around the mouse
-def getHSV(event, x, y, flags, param):
+def addMask(event, x, y, flags, param):
 	global img_hsv
+	if (event != cv.EVENT_LBUTTONDOWN or img_hsv is None):
+		return
+	
 	#If left mouse is pressed, display the average HSV values within a square around the mouse pointer
 	if (event == cv.EVENT_LBUTTONDOWN):
 		h, w, _ = img_hsv.shape		#Gets the size of the image
-		d = 2											#Size of the square
-		y_start = max(0, y-2)			#Computes the square to be checked inside, bounds within the size of the frame
-		y_end = min(h, y+d+1)
-		x_start = max(0, x-2)
-		x_end = min(w, x+d+1)
+		d = 1											#Size of the square
 
+		#Gets x and y values for square of size 2d+1 around the mouse pointer, capping the values to the size of the image
+		y0, y1 = max(0, y-d), min(h, y+d+1)
+		x0, x1 = max(0, x-d), min(w, x+d+1)
 
-		hsv = img_hsv[y_start:y_end, x_start:x_end] #Creates a matrix filled with the acquired values
-		avg_hsv = cv.mean(hsv)											#Computes the average of the hsv matrix
-		vals = normalize_hsv(avg_hsv[0], avg_hsv[1], avg_hsv[2])	#Normalizes the values to the standard established in the colors dict
-		print(f"HSV at ({x}, {y}): {vals}")	#Displays the computed HSV values to the user
+		#If the square is outside the bounds of the image, print an error message and return
+		if y1 <= y0 or x1 <= x0:
+			print(f"Click ({x}, {y}) outside image ({w}x{h})")
+			return
+
+		hsv = img_hsv[y0:y1, x0:x1]	#Gets the HSV values of the pixels within the square
+
+		ang = hsv[..., 0].astype(np.float32) * 2 * np.pi / 180 #Converts the hue values from degrees to radians for averaging
+
+		#Computes the average hue value by converting the hue values to Cartesian coordinates, averaging them, and converting back to polar coordinates
+		mean_hue = (np.arctan2(np.sin(ang).mean(), np.cos(ang).mean()) % (2 * np.pi) * 180 / (2 * np.pi))
+
+		#Computes the average saturation and value by averaging the values of the pixels within the square
+		s = hsv[..., 1].mean()
+		v = hsv[..., 2].mean()
+
+		#Normalizes the HSV values to the notation used in the colors dict
+		vals = normalize_hsv(mean_hue, s, v)
+		upper, lower = createBounds(vals[0], vals[1], vals[2], 12, 30, 35) #Creates the upper and lower bounds for the color based on the average HSV values and the specified padding values
+
+		bounds_list.append((lower, upper))	#Appends the lower and upper bounds to the bounds_list, which will be used to create a mask for the specified color
+
 
 #This function normalizes the RGB values of each pixel to account for changes in color due to lighting
 def chromacityNormalization(image, alpha=1.0):
@@ -140,27 +163,39 @@ def blurLab(image, sigmaX=7):
 
 	return hsv_smoothed
 
+def makeMask(img_hsv, hi, lo):
+	if lo[0] <= hi[0]:
+		return cv.inRange(img_hsv, lo, hi)
+	m1 = cv.inRange(img_hsv, np.array([0, lo[1], lo[2]]), hi)
+	m2 = cv.inRange(img_hsv, lo, np.array([179, hi[1], hi[2]]))
+	return cv.bitwise_or(m1, m2)
+
+
 def main():
 	global img_hsv
+	global mask
+	global upper_bound, lower_bound
 	kSizeX = 9
 	kSizeY = 9
 	idx = 5
 
 	alpha = 7.2
 	frame_count = 0
+
+	cv.namedWindow("HSV")
+	cv.setMouseCallback("HSV", addMask)
+
+	closeKernel = cv.getStructuringElement(cv.MORPH_ELLIPSE, (7, 7))
+	openKernel = cv.getStructuringElement(cv.MORPH_ELLIPSE, (3, 3))
+
 	while True:
 		frame_count += 1
 		key = cv.waitKey(1) & 0xFF
 		ret, frame = cap.read()
-		cv.namedWindow("HSV")
-		cv.setMouseCallback("HSV", getHSV)
 		if not ret:
 			print("Image not read")
 			break
 
-		if (frame_count % 500 == 0):
-			print("Program Running")
-			frame_count = 1
 
 		frame = cv.flip(frame, 1)
 
@@ -198,37 +233,25 @@ def main():
 
 
 		#cv.circle(img_hsv, (320, 240), 5, (0, 255, 0), -1)
-		#cv.imshow("HSV", img_hsv)
+		cv.imshow("HSV", img_hsv)
 		
-		upper_bound, lower_bound = getColorRange("Green", 30, 40, 50)
-		#upper_bound, lower_bound = createBounds(50, 60, 80, 15, 40, 30)
+		#upper_bound, lower_bound = getColorRange("Green", 30, 40, 50)
+		#upper_bound, lower_bound = createBounds(50, 60, 80, 30, 30, 10)
 
+		mask = np.zeros(frame.shape[:2], np.uint8) #Clears the current mask to avoid overlapping masks from previous frames
 
-		if lower_bound[0] <= upper_bound[0]:
-			mask = cv.inRange(img_hsv, lower_bound, upper_bound)
-		else:
-			min_bound = np.array([0, lower_bound[1], lower_bound[2]])
-			msk1 = cv.inRange(img_hsv, min_bound, upper_bound)
-
-			max_bound = np.array([179, upper_bound[1], upper_bound[2]])
-			msk2 = cv.inRange(img_hsv, lower_bound, max_bound)
-
-			mask = cv.bitwise_or(msk1, msk2)
-
-
-
-		closeKernel = cv.getStructuringElement(cv.MORPH_ELLIPSE, (17, 17))
-		openKernel = cv.getStructuringElement(cv.MORPH_ELLIPSE, (5, 5))
+		#Loops through the bounds_list and creates a mask for each color range, combining them into a single mask
+		for lo, hi in bounds_list:
+			mask = cv.bitwise_or(mask, makeMask(img_hsv, hi, lo))
 
 		mask = cv.morphologyEx(mask, cv.MORPH_CLOSE, closeKernel)
 		mask = cv.morphologyEx(mask, cv.MORPH_OPEN, openKernel)
 
 		num_labels, labels, stats, centroids = cv.connectedComponentsWithStats(mask, connectivity=8)
-
-		result = cv.bitwise_and(frame, frame, mask=mask)
+		result = cv.bitwise_or(frame, frame, mask=mask)
 
 		
-
+		#Loops through the connected components in the mask and draws bounding boxes and centroids for each component that meets the area criteria
 		for i in range(1, num_labels):
 			x = stats[i, cv.CC_STAT_LEFT]
 			y = stats[i, cv.CC_STAT_TOP]
@@ -236,26 +259,28 @@ def main():
 			h = stats[i, cv.CC_STAT_HEIGHT]
 			area = stats[i, cv.CC_STAT_AREA]
 
-			cX, cY = centroids[i]
-
-			if area > 2000:
+			if area > 2000 and area < 30000:
+				cX, cY = centroids[i]
 				cv.rectangle(result, (x, y), (x+w, y+h), (0, 255, 0), 2)
-
 				cv.circle(result, (int(cX), int(cY)), 4, (0, 0, 255), -1)
-				#print("Area: {}".format(area))
 
-
-		cv.imshow("Mask", mask)
+		#cv.imshow("Mask", mask)
 		cv.imshow("Filtered", result)
 
-
+		#if the 'q' key is pressed, break the loop and exit the program
 		if key == ord('q'): 
 			break
 		#idx += 1
 		#if idx > 1000: idx = 0
+
+		#If the 'r' key is pressed, clear the bounds_list to remove all color ranges from the mask
+		elif key == ord('r'):
+			bounds_list.clear()
+
 	cap.release()
 	cv.destroyAllWindows()
 
+	#Saves the colors dict to a JSON file for future use
 	with open(FILE_NAME, "w+", encoding="utf-8") as file:
 		json.dump(colors, file)
 
